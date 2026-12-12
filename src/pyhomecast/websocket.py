@@ -39,6 +39,8 @@ class HomecastWebSocket:
         session: An aiohttp ClientSession (caller manages its lifecycle).
         api_url: Base URL of the Homecast API (https scheme).
         device_id: Persistent device identifier for this connection.
+        community: Authenticate over the relay protocol.
+        ws_port: Community relay's advertised WebSocket port on direct connections.
     """
 
     def __init__(
@@ -47,6 +49,7 @@ class HomecastWebSocket:
         api_url: str = DEFAULT_API_URL,
         device_id: str = "",
         community: bool = False,
+        ws_port: int | None = None,
     ) -> None:
         self._session = session
         self._api_url = api_url.rstrip("/")
@@ -59,6 +62,10 @@ class HomecastWebSocket:
         self._closing = False
         self._reconnect_delay = 1.0
         self._community = community
+        if ws_port is not None and not 1 <= ws_port <= 65535:
+            raise ValueError("Invalid WebSocket port")
+        self._ws_port = ws_port
+        self._restart: asyncio.Task[None] | None = None
 
     @property
     def connected(self) -> bool:
@@ -83,6 +90,8 @@ class HomecastWebSocket:
             HomecastAuthError: If the server rejects the token.
             HomecastConnectionError: If the connection cannot be established.
         """
+        if self._tasks or self._restart or self._ws:
+            await self.disconnect()
         self._token = token
         self._closing = False
         await self._connect()
@@ -98,18 +107,18 @@ class HomecastWebSocket:
         except aiohttp.WSServerHandshakeError as err:
             if err.status in (401, 403):
                 raise HomecastAuthError(
-                    f"WebSocket auth failed: {err}", status=err.status
-                ) from err
+                    f"WebSocket auth failed (HTTP {err.status})", status=err.status
+                ) from None
             raise HomecastConnectionError(
-                f"WebSocket handshake failed: {err}"
-            ) from err
+                f"WebSocket handshake failed (HTTP {err.status})", status=err.status
+            ) from None
         except (aiohttp.ClientError, OSError) as err:
             raise HomecastConnectionError(
-                f"WebSocket connection failed: {err}"
-            ) from err
+                f"WebSocket connection failed ({type(err).__name__})"
+            ) from None
 
         self._reconnect_delay = 1.0
-        _LOGGER.info("WebSocket connected to %s", self._api_url)
+        _LOGGER.info("WebSocket connected")
 
         # Community mode: authenticate via protocol message
         if self._community and self._token:
@@ -129,13 +138,21 @@ class HomecastWebSocket:
     async def disconnect(self) -> None:
         """Disconnect the WebSocket and cancel background tasks."""
         self._closing = True
-        for task in self._tasks:
-            task.cancel()
-        self._tasks.clear()
+        if self._restart and not self._restart.done():
+            self._restart.cancel()
+            await asyncio.gather(self._restart, return_exceptions=True)
+        self._restart = None
+        await self._cancel_workers()
         if self._ws and not self._ws.closed:
             await self._ws.close()
         self._ws = None
         _LOGGER.info("WebSocket disconnected")
+
+    async def _cancel_workers(self) -> None:
+        tasks, self._tasks = self._tasks, []
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def subscribe(self, home_keys: list[str]) -> None:
         """Subscribe to state updates for the given homes.
@@ -187,7 +204,7 @@ class HomecastWebSocket:
             _LOGGER.exception("WebSocket message loop error")
 
         if not self._closing:
-            asyncio.create_task(self._auto_reconnect())
+            self._queue_reconnect()
 
     def _handle_message(self, data: dict[str, Any]) -> None:
         """Process a single incoming message."""
@@ -203,7 +220,7 @@ class HomecastWebSocket:
 
         if msg_type == "reconnect":
             _LOGGER.info("Server requested reconnect")
-            asyncio.create_task(self._reconnect())
+            self._queue_reconnect()
             return
 
         if msg_type == "config":
@@ -236,6 +253,11 @@ class HomecastWebSocket:
         except asyncio.CancelledError:
             return
 
+    def _queue_reconnect(self) -> None:
+        if self._closing or (self._restart and not self._restart.done()):
+            return
+        self._restart = asyncio.create_task(self._reconnect())
+
     async def _reconnect(self) -> None:
         """Graceful reconnect (e.g. after server sends 'reconnect')."""
         if self._ws and not self._ws.closed:
@@ -248,15 +270,15 @@ class HomecastWebSocket:
         if self._closing or not self._token:
             return
 
-        for task in self._tasks:
-            task.cancel()
-        self._tasks.clear()
+        await self._cancel_workers()
 
         while not self._closing:
             _LOGGER.info(
                 "Reconnecting in %.0fs...", self._reconnect_delay
             )
             await asyncio.sleep(self._reconnect_delay)
+            if self._closing:
+                return
             self._reconnect_delay = min(
                 self._reconnect_delay * 2, _MAX_RECONNECT_DELAY
             )
@@ -269,8 +291,13 @@ class HomecastWebSocket:
                 return
             except (HomecastAuthError, HomecastConnectionError) as err:
                 _LOGGER.warning("Reconnect failed: %s", err)
-            except Exception:
-                _LOGGER.exception("Unexpected reconnect error")
+            except Exception as err:
+                _LOGGER.warning("Reconnect failed (%s)", type(err).__name__)
+            # The transport may have opened before authentication or subscribe failed.
+            await self._cancel_workers()
+            if self._ws and not self._ws.closed:
+                await self._ws.close()
+            self._ws = None
 
     def _build_ws_url(self) -> str:
         """Build the WebSocket URL with query parameters."""
@@ -278,10 +305,19 @@ class HomecastWebSocket:
         ws_scheme = "wss" if parsed.scheme == "https" else "ws"
 
         if self._community:
-            # Community mode: WS runs on HTTP port + 1, no path or query params
-            host = parsed.hostname or "localhost"
-            port = (parsed.port or 5656) + 1
-            return f"{ws_scheme}://{host}:{port}"
+            # Match the web client's origin contract, including default ports.
+            host = parsed.hostname
+            if not host or parsed.username is not None or parsed.scheme not in ("http", "https"):
+                raise ValueError("Invalid Community relay origin")
+            if ":" in host:
+                host = f"[{host}]"
+            default = 443 if parsed.scheme == "https" else 80
+            if parsed.port is None or parsed.port == default:
+                return f"{ws_scheme}://{host}/ws"
+            port = self._ws_port or parsed.port + 1
+            if not 1 <= port <= 65535:
+                raise ValueError("Invalid WebSocket port")
+            return f"{ws_scheme}://{host}:{port}/ws"
 
         params = urlencode({
             "token": self._token or "",

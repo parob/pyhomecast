@@ -45,6 +45,14 @@ async with aiohttp.ClientSession() as session:
 - `set_state(updates)` - Control devices
 - `run_scene(home, name)` - Execute a scene
 
+### HomecastWebSocket
+
+For a Community relay pass `community=True` and its HTTP origin. A direct
+connection uses the advertised `ws_port` or the next port. A default-port
+origin uses the same host at `/ws`. Call `disconnect()` to stop retries.
+Connection failures expose the category and available HTTP status. Keep
+credentials out of diagnostics.
+
 ### Models
 
 - `HomecastState` - Contains `devices` and `homes` dicts
